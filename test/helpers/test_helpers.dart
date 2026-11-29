@@ -13,6 +13,7 @@ class FakeApiService extends ApiService {
   String? voucherIdToReturn;
   List<Event>? eventsToReturn;
   Duration? checkStatusDelay;
+  Duration? generateBnbQrDelay;
   Exception? exceptionToThrow;
   int? throwExceptionTimes;
   int generateBnbQrCallCount = 0;
@@ -29,6 +30,7 @@ class FakeApiService extends ApiService {
     String? voucherId,
     String? voucherIdToReturn,
     this.checkStatusDelay,
+    this.generateBnbQrDelay,
     this.exceptionToThrow,
     this.throwExceptionTimes,
     this.bnbQrResponseToReturn,
@@ -47,6 +49,9 @@ class FakeApiService extends ApiService {
     required List<AttendeeInput> attendees,
   }) async {
     generateBnbQrCallCount++;
+    if (generateBnbQrDelay != null) {
+      await Future.delayed(generateBnbQrDelay!);
+    }
     if (generateBnbQrError != null) {
       throw generateBnbQrError!;
     }

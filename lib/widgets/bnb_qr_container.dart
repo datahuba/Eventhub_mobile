@@ -39,7 +39,39 @@ class BnbQrContainer extends StatelessWidget {
         ),
         child: Column(
           children: [
-            if (isFailed) ...[
+            if (isRetrying || (!isFailed && qrBytes == null)) ...[
+              const SizedBox(
+                width: 240,
+                height: 240,
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    CircularProgressIndicator(
+                      key: Key('bnb_qr_regenerating_spinner'),
+                      color: AppColors.accent,
+                    ),
+                    SizedBox(height: 14),
+                    Text(
+                      'Regenerando QR...',
+                      style: TextStyle(
+                        color: AppColors.fgMuted,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 12),
+              const Text(
+                'Aguardá un momento...',
+                style: TextStyle(
+                  color: AppColors.fgMuted,
+                  fontWeight: FontWeight.w600,
+                  fontSize: 13,
+                ),
+              ),
+            ] else if (isFailed) ...[
               Container(
                 width: 240,
                 padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 20),
@@ -64,15 +96,9 @@ class BnbQrContainer extends StatelessWidget {
                     ),
                     const SizedBox(height: 16),
                     ElevatedButton.icon(
-                      onPressed: isRetrying ? null : onRetry,
-                      icon: isRetrying
-                          ? const SizedBox(
-                              width: 14,
-                              height: 14,
-                              child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
-                            )
-                          : const Icon(Icons.refresh, size: 16),
-                      label: Text(isRetrying ? 'Reintentando...' : 'Reintentar'),
+                      onPressed: onRetry,
+                      icon: const Icon(Icons.refresh, size: 16),
+                      label: const Text('Reintentar'),
                       style: ElevatedButton.styleFrom(
                         backgroundColor: AppColors.accent,
                         foregroundColor: AppColors.accentFg,
@@ -95,7 +121,7 @@ class BnbQrContainer extends StatelessWidget {
                   ],
                 ),
               ),
-            ] else if (qrBytes != null) ...[
+            ] else ...[
               ClipRRect(
                 borderRadius: BorderRadius.circular(8),
                 child: Image.memory(
@@ -103,19 +129,6 @@ class BnbQrContainer extends StatelessWidget {
                   width: 240,
                   height: 240,
                   fit: BoxFit.contain,
-                ),
-              ),
-              const SizedBox(height: 12),
-              const Text(
-                'Escaneá con cualquier app bancaria',
-                style: TextStyle(color: AppColors.fg, fontWeight: FontWeight.bold, fontSize: 13),
-              ),
-            ] else ...[
-              const SizedBox(
-                width: 240,
-                height: 240,
-                child: Center(
-                  child: CircularProgressIndicator(color: AppColors.accent),
                 ),
               ),
               const SizedBox(height: 12),
