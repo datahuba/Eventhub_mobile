@@ -7,6 +7,7 @@ import 'package:eventhub_mobile/models/order.dart';
 import 'package:eventhub_mobile/screens/bnb_payment_screen.dart';
 import 'package:eventhub_mobile/screens/payment_success_screen.dart';
 import 'package:eventhub_mobile/widgets/bnb_countdown_badge.dart';
+import 'package:eventhub_mobile/widgets/bnb_qr_container.dart';
 import '../helpers/test_helpers.dart';
 
 void main() {
@@ -956,6 +957,166 @@ void main() {
       final callsAtExpiry = fakeApi.checkStatusCallCount;
       await tester.pump(const Duration(seconds: 4));
       expect(fakeApi.checkStatusCallCount, callsAtExpiry);
+    });
+  });
+
+  group('Issue #37: Feedback visual durante regeneración de QR', () {
+    testWidgets('limpia _qrBytes y muestra CircularProgressIndicator con "Regenerando QR..." durante los 2s del await, luego muestra el nuevo QR', (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(800, 1400);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final initialResponse = createDummyBnbResponse(
+        orderId: 'ORD-INIT-001',
+        qrId: 'QR-INIT-001',
+      );
+      final regeneratedResponse = createDummyBnbResponse(
+        orderId: 'ORD-REGEN-002',
+        qrId: 'QR-REGEN-002',
+      );
+
+      final fakeApi = FakeApiService(
+        statusToReturn: PaymentVerificationStatus.pending,
+        generateBnbQrDelay: const Duration(seconds: 2),
+        bnbQrResponseToReturn: regeneratedResponse,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: BnbPaymentScreen(
+            event: createDummyEvent(),
+            selectedTier: TicketTier(name: 'General', price: 100.0),
+            bnbResponse: initialResponse,
+            attendees: [AttendeeInput(name: 'Carlos Perez', ci: '1234567')],
+            apiService: fakeApi,
+          ),
+        ),
+      );
+
+      final dynamic state = tester.state(find.byType(BnbPaymentScreen));
+
+      // Estado inicial: QR viejo visible y sin spinner de regeneración
+      expect(state.qrBytesForTest, isNotNull);
+      expect(find.byType(Image), findsOneWidget);
+      expect(find.text('Escaneá con cualquier app bancaria'), findsOneWidget);
+      expect(find.byKey(const Key('bnb_qr_regenerating_spinner')), findsNothing);
+      expect(find.text('Regenerando QR...'), findsNothing);
+
+      // Disparar regeneración con latencia de 2s
+      final future = state.regenerateQrForTest();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+
+      // Durante el await: _qrBytes es null, el QR viejo desapareció y el spinner es visible
+      expect(state.qrBytesForTest, isNull);
+      expect(find.byType(Image), findsNothing);
+      expect(find.byType(CircularProgressIndicator), findsOneWidget);
+      expect(find.byKey(const Key('bnb_qr_regenerating_spinner')), findsOneWidget);
+      expect(find.text('Regenerando QR...'), findsOneWidget);
+      expect(find.text('Escaneá con cualquier app bancaria'), findsNothing);
+
+      // Avanzar el resto de los 2s hasta completar la regeneración
+      await tester.pump(const Duration(seconds: 2));
+      await future;
+      await tester.pumpAndSettle();
+
+      // Tras el éxito: spinner desaparece y se renderiza el nuevo QR
+      expect(state.qrBytesForTest, isNotNull);
+      expect(state.activeBnbResponseForTest.orderId, 'ORD-REGEN-002');
+      expect(find.byType(CircularProgressIndicator), findsNothing);
+      expect(find.byKey(const Key('bnb_qr_regenerating_spinner')), findsNothing);
+      expect(find.text('Regenerando QR...'), findsNothing);
+      expect(find.byType(Image), findsOneWidget);
+      expect(find.text('Escaneá con cualquier app bancaria'), findsOneWidget);
+    });
+
+    testWidgets('al presionar Reintentar tras fallo de Base64, muestra spinner durante los 2s y luego muestra error si falla', (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(800, 1400);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final fakeApi = FakeApiService(
+        generateBnbQrDelay: const Duration(seconds: 2),
+        generateBnbQrException: const SocketException('Sin conexión'),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: BnbPaymentScreen(
+            event: createDummyEvent(),
+            selectedTier: TicketTier(name: 'General', price: 100.0),
+            bnbResponse: createDummyBnbResponse(qrBase64: '### INVALID BASE64 ###'),
+            attendees: [AttendeeInput(name: 'Carlos Perez', ci: '1234567')],
+            apiService: fakeApi,
+          ),
+        ),
+      );
+
+      final dynamic state = tester.state(find.byType(BnbPaymentScreen));
+
+      // Presionar Reintentar
+      await tester.tap(find.widgetWithText(ElevatedButton, 'Reintentar'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+
+      // Durante los 2s: muestra spinner y "Regenerando QR..." en lugar del panel de error
+      expect(state.qrBytesForTest, isNull);
+      expect(find.byType(CircularProgressIndicator), findsOneWidget);
+      expect(find.text('Regenerando QR...'), findsOneWidget);
+      expect(find.widgetWithText(ElevatedButton, 'Reintentar'), findsNothing);
+
+      // Terminan los 2s y falla con SocketException -> vuelve botón Reintentar y _qrBytes sigue null
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pumpAndSettle();
+
+      expect(state.qrBytesForTest, isNull);
+      expect(find.byType(Image), findsNothing);
+      expect(find.byKey(const Key('bnb_qr_regenerating_spinner')), findsNothing);
+      expect(find.widgetWithText(ElevatedButton, 'Reintentar'), findsOneWidget);
+      expect(
+        find.text('Reintento fallido. Probá más tarde o contactá a soporte.'),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets('BnbQrContainer separa carga inicial (qrBytes null, isRetrying false) de regeneración (isRetrying true)', (WidgetTester tester) async {
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: BnbQrContainer(
+              qrBytes: null,
+              isFailed: false,
+              isRetrying: false,
+            ),
+          ),
+        ),
+      );
+
+      // Carga inicial: muestra spinner sin texto de regeneración y conserva el texto bancario
+      expect(find.byType(CircularProgressIndicator), findsOneWidget);
+      expect(find.byKey(const Key('bnb_qr_regenerating_spinner')), findsNothing);
+      expect(find.text('Escaneá con cualquier app bancaria'), findsOneWidget);
+      expect(find.text('Regenerando QR...'), findsNothing);
+      expect(find.text('Aguardá un momento...'), findsNothing);
+
+      // Regeneración activa: muestra spinner de regeneración y sus textos propios
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: BnbQrContainer(
+              qrBytes: null,
+              isFailed: false,
+              isRetrying: true,
+            ),
+          ),
+        ),
+      );
+
+      expect(find.byType(CircularProgressIndicator), findsOneWidget);
+      expect(find.byKey(const Key('bnb_qr_regenerating_spinner')), findsOneWidget);
+      expect(find.text('Regenerando QR...'), findsOneWidget);
+      expect(find.text('Aguardá un momento...'), findsOneWidget);
+      expect(find.text('Escaneá con cualquier app bancaria'), findsNothing);
     });
   });
 }

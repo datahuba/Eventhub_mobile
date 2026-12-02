@@ -183,11 +183,13 @@ class _BnbPaymentScreenState extends State<BnbPaymentScreen> {
 
     if (mounted) {
       setState(() {
+        _qrBytes = null;
         _isRetryingQr = true;
         _retryFailed = false;
         _retryErrorMessage = null;
       });
     } else {
+      _qrBytes = null;
       _isRetryingQr = true;
       _retryFailed = false;
       _retryErrorMessage = null;
