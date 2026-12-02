@@ -39,7 +39,7 @@ class BnbQrContainer extends StatelessWidget {
         ),
         child: Column(
           children: [
-            if (isRetrying || (!isFailed && qrBytes == null)) ...[
+            if (isRetrying) ...[
               const SizedBox(
                 width: 240,
                 height: 240,
@@ -122,15 +122,24 @@ class BnbQrContainer extends StatelessWidget {
                 ),
               ),
             ] else ...[
-              ClipRRect(
-                borderRadius: BorderRadius.circular(8),
-                child: Image.memory(
-                  qrBytes!,
+              if (qrBytes != null)
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(8),
+                  child: Image.memory(
+                    qrBytes!,
+                    width: 240,
+                    height: 240,
+                    fit: BoxFit.contain,
+                  ),
+                )
+              else
+                const SizedBox(
                   width: 240,
                   height: 240,
-                  fit: BoxFit.contain,
+                  child: Center(
+                    child: CircularProgressIndicator(color: AppColors.accent),
+                  ),
                 ),
-              ),
               const SizedBox(height: 12),
               const Text(
                 'Escaneá con cualquier app bancaria',
