@@ -24,6 +24,7 @@ class FakeApiService extends ApiService {
   BnbQrResponse? bnbQrResponseToReturn;
   Exception? generateBnbQrException;
   Object? generateBnbQrError;
+  Future<BnbQrResponse> Function()? generateBnbQrHandler;
   Future<List<Event>> Function()? getEventsHandler;
 
   FakeApiService({
@@ -39,6 +40,7 @@ class FakeApiService extends ApiService {
     this.bnbQrResponseToReturn,
     this.generateBnbQrException,
     this.generateBnbQrError,
+    this.generateBnbQrHandler,
     this.getEventsHandler,
   }) : voucherIdToReturn = voucherId ?? voucherIdToReturn;
 
@@ -54,6 +56,9 @@ class FakeApiService extends ApiService {
     generateBnbQrCallCount++;
     if (generateBnbQrDelay != null) {
       await Future.delayed(generateBnbQrDelay!);
+    }
+    if (generateBnbQrHandler != null) {
+      return generateBnbQrHandler!();
     }
     if (generateBnbQrError != null) {
       throw generateBnbQrError!;

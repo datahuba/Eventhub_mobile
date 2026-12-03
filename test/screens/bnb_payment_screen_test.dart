@@ -1198,7 +1198,7 @@ void main() {
       expect(fakeApi.cancelledOrderIds, ['ORD-12345']);
     });
 
-    testWidgets('tras regenerar QR, dispose sin pagar cancela el orderId y orderToken de la orden activa', (WidgetTester tester) async {
+    testWidgets('tras regenerar QR, cancela la orden previa al reemplazarla y cancela la nueva orden activa en dispose', (WidgetTester tester) async {
       tester.view.physicalSize = const Size(800, 1400);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.resetPhysicalSize);
@@ -1232,14 +1232,129 @@ void main() {
       await tester.tap(find.widgetWithText(ElevatedButton, 'Reintentar'));
       await tester.pump();
       await tester.pump();
-      expect(fakeApi.cancelOrderCallCount, 0);
+      expect(fakeApi.cancelOrderCallCount, 1);
+      expect(fakeApi.cancelledOrderIds, ['ORD-INIT-001']);
+      expect(fakeApi.cancelOrderCalls.single.orderToken, 'tok-init-001');
 
       await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
       await tester.pumpAndSettle();
 
+      expect(fakeApi.cancelOrderCallCount, 2);
+      expect(fakeApi.cancelledOrderIds, ['ORD-INIT-001', 'ORD-REGEN-777']);
+      expect(fakeApi.cancelOrderCalls[1].orderToken, 'tok-regen-777');
+    });
+
+    testWidgets('al regenerar QR con Base64 inválido, cancela de inmediato la orden generada y conserva la orden previa hasta dispose', (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(800, 1400);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final fakeApi = FakeApiService(
+        statusToReturn: PaymentVerificationStatus.pending,
+        bnbQrResponseToReturn: createDummyBnbResponse(
+          orderId: 'ORD-BAD-QR-002',
+          orderToken: 'tok-bad-qr-002',
+          qrId: 'QR-BAD-002',
+          qrBase64: 'data:image/png;base64,@@@corrupto@@@',
+        ),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: BnbPaymentScreen(
+            event: createDummyEvent(),
+            selectedTier: TicketTier(name: 'General', price: 100.0),
+            bnbResponse: createDummyBnbResponse(
+              orderId: 'ORD-INIT-001',
+              orderToken: 'tok-init-001',
+              qrBase64: '### INVALID BASE64 ###',
+            ),
+            attendees: [AttendeeInput(name: 'Juan Perez', ci: '1234567')],
+            apiService: fakeApi,
+            initialSecondsRemaining: 900,
+          ),
+        ),
+      );
+
+      await tester.tap(find.widgetWithText(ElevatedButton, 'Reintentar'));
+      await tester.pump();
+      await tester.pumpAndSettle();
+
+      final dynamic state = tester.state(find.byType(BnbPaymentScreen));
+      expect(fakeApi.generateBnbQrCallCount, 1);
+      expect(state.isRetryFailedForTest, isTrue);
+      expect(state.qrBytesForTest, isNull);
+      expect(state.activeBnbResponseForTest.orderId, 'ORD-INIT-001');
+
+      // La orden recién creada con QR inválido fue cancelada inmediatamente
       expect(fakeApi.cancelOrderCallCount, 1);
-      expect(fakeApi.cancelledOrderIds, ['ORD-REGEN-777']);
-      expect(fakeApi.cancelOrderCalls.single.orderToken, 'tok-regen-777');
+      expect(fakeApi.cancelledOrderIds, ['ORD-BAD-QR-002']);
+      expect(fakeApi.cancelOrderCalls.single.orderToken, 'tok-bad-qr-002');
+
+      // Al cerrar/desmontar la pantalla, también se cancela la orden previa conservada
+      await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
+      await tester.pumpAndSettle();
+
+      expect(fakeApi.cancelOrderCallCount, 2);
+      expect(fakeApi.cancelledOrderIds, ['ORD-BAD-QR-002', 'ORD-INIT-001']);
+      expect(fakeApi.cancelOrderCalls[1].orderToken, 'tok-init-001');
+    });
+
+    testWidgets('si la pantalla se desmonta mientras generateBnbQr está pendiente, cancela la orden previa en dispose y la orden tardía al resolverse', (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(800, 1400);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final regenCompleter = Completer<BnbQrResponse>();
+      final fakeApi = FakeApiService(
+        statusToReturn: PaymentVerificationStatus.pending,
+        generateBnbQrHandler: () => regenCompleter.future,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: BnbPaymentScreen(
+            event: createDummyEvent(),
+            selectedTier: TicketTier(name: 'General', price: 100.0),
+            bnbResponse: createDummyBnbResponse(
+              orderId: 'ORD-INIT-001',
+              orderToken: 'tok-init-001',
+              qrBase64: '### INVALID BASE64 ###',
+            ),
+            attendees: [AttendeeInput(name: 'Juan Perez', ci: '1234567')],
+            apiService: fakeApi,
+            initialSecondsRemaining: 900,
+          ),
+        ),
+      );
+
+      await tester.tap(find.widgetWithText(ElevatedButton, 'Reintentar'));
+      await tester.pump();
+      expect(fakeApi.generateBnbQrCallCount, 1);
+      expect(regenCompleter.isCompleted, isFalse);
+      expect(fakeApi.cancelOrderCallCount, 0);
+
+      // Desmontar mientras generateBnbQr() sigue pendiente -> dispose cancela la orden inicial
+      await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
+      await tester.pump();
+
+      expect(fakeApi.cancelOrderCallCount, 1);
+      expect(fakeApi.cancelledOrderIds, ['ORD-INIT-001']);
+      expect(fakeApi.cancelOrderCalls.single.orderToken, 'tok-init-001');
+
+      // Al resolverse tarde la petición, la nueva orden generada también se cancela sin quedar huérfana
+      regenCompleter.complete(
+        createDummyBnbResponse(
+          orderId: 'ORD-LATE-003',
+          orderToken: 'tok-late-003',
+          qrId: 'QR-LATE-003',
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(fakeApi.cancelOrderCallCount, 2);
+      expect(fakeApi.cancelledOrderIds, ['ORD-INIT-001', 'ORD-LATE-003']);
+      expect(fakeApi.cancelOrderCalls[1].orderToken, 'tok-late-003');
     });
 
     testWidgets('cuando _paymentCompleted es true al navegar a PaymentSuccessScreen, dispose NO invoca cancelOrder', (WidgetTester tester) async {
@@ -1452,7 +1567,18 @@ void main() {
         expect(capturedBody['orderId'], 'ORD-999');
         expect(logs, isEmpty);
 
-        // Ante 404, 409 o 500, no lanza excepción y registra el fallo HTTP en debug enmascarado
+        // Ante 401, 404, 409 o 500, no lanza excepción y registra el fallo HTTP en debug enmascarado
+        final unauthorizedClient = MockClient(
+          (_) async => http.Response(
+            '{"error":"Unauthorized","orderToken":"opaque-order-token-xyz-987","order_token":"opaque-snake-456"}',
+            401,
+          ),
+        );
+        await expectLater(
+          ApiService(client: unauthorizedClient).cancelOrder('ORD-999', orderToken: 'tok-999'),
+          completes,
+        );
+
         final notFoundClient = MockClient(
           (_) async => http.Response('{"error":"Not Found","token":"secret-tok"}', 404),
         );
@@ -1480,9 +1606,24 @@ void main() {
           completes,
         );
 
+        expect(
+          logs.any(
+            (l) =>
+                l.contains('Error HTTP 401') &&
+                l.contains('[REDACTED]') &&
+                !l.contains('opaque-order-token-xyz-987') &&
+                !l.contains('opaque-snake-456'),
+          ),
+          isTrue,
+        );
         expect(logs.any((l) => l.contains('Error HTTP 404') && l.contains('[REDACTED]') && !l.contains('secret-tok')), isTrue);
         expect(logs.any((l) => l.contains('Error HTTP 409') && l.contains('[REDACTED_EMAIL]') && !l.contains('buyer@example.com')), isTrue);
         expect(logs.any((l) => l.contains('Error HTTP 500') && l.contains('Bearer [REDACTED]') && !l.contains('secret-jwt-value')), isTrue);
+
+        final maskedDirect = maskSensitiveData('{"orderToken":"opaque-direct-123"} orderToken=opaque-kv-456');
+        expect(maskedDirect, contains('[REDACTED]'));
+        expect(maskedDirect, isNot(contains('opaque-direct-123')));
+        expect(maskedDirect, isNot(contains('opaque-kv-456')));
 
         // Ante SocketException, fire-and-forget no propaga excepción y registra en debug
         final socketFailClient = MockClient((_) async => throw const SocketException('Offline'));

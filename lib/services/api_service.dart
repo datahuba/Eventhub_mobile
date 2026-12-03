@@ -26,7 +26,7 @@ String maskSensitiveData(String input) {
   // Pares clave=valor o clave: valor sensibles (tokens, secretos, PII), con o sin comillas JSON
   masked = masked.replaceAllMapped(
     RegExp(
-      r'''\b(token|access_token|refresh_token|secret|password|passwd|pwd|api[_-]?key|authorization|auth|cookie|session|ci|dni|phone|celular|telefono)["']?\s*([:=])\s*("[^"]*"|'[^']*'|[^\s,;}\]]+)''',
+      r'''\b([a-z0-9_-]*token|client[_-]?secret|api[_-]?secret|secret|password|passwd|pwd|api[_-]?key|authorization|auth|cookie|session|ci|dni|buyer[_-]?phone|phone|celular|telefono)["']?\s*([:=])\s*("[^"]*"|'[^']*'|[^\s,;}\]]+)''',
       caseSensitive: false,
     ),
     (m) => '${m.group(1)}${m.group(2)}[REDACTED]',
