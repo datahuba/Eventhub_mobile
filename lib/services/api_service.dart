@@ -233,21 +233,37 @@ class ApiService {
     }
   }
 
-  /// Cancela/libera una orden BNB pendiente llamando a POST /api/payments/bnb/cancel
-  /// en modo fire-and-forget sin propagar excepciones durante dispose().
-  Future<void> cancelOrder(String orderId) async {
+  /// Cancela/libera una orden BNB pendiente llamando a
+  /// POST /api/payments/bnb/:orderId/cancel en modo fire-and-forget
+  /// sin propagar excepciones durante dispose().
+  Future<void> cancelOrder(String orderId, {String? orderToken}) async {
     final trimmedId = orderId.trim();
     if (trimmedId.isEmpty) return;
 
     try {
-      final uri = Uri.parse(ApiConfig.cancelBnbOrderEndpoint);
-      await _client
+      final uri = Uri.parse(ApiConfig.cancelBnbOrderEndpoint(trimmedId));
+      final trimmedToken = orderToken?.trim();
+      final headers = <String, String>{
+        'Content-Type': 'application/json',
+        if (trimmedToken != null && trimmedToken.isNotEmpty)
+          'Authorization': 'Bearer $trimmedToken',
+      };
+
+      final response = await _client
           .post(
             uri,
-            headers: {'Content-Type': 'application/json'},
+            headers: headers,
             body: jsonEncode({'orderId': trimmedId}),
           )
           .timeout(const Duration(seconds: 5));
+
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        if (kDebugMode) {
+          debugPrint(
+            'Error HTTP ${response.statusCode} al cancelar orden BNB ($trimmedId): ${maskSensitiveData(response.body)}',
+          );
+        }
+      }
     } catch (e) {
       if (kDebugMode) {
         debugPrint(

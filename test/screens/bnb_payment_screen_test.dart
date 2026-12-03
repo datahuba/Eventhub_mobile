@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
@@ -12,6 +13,7 @@ import 'package:eventhub_mobile/screens/bnb_payment_screen.dart';
 import 'package:eventhub_mobile/screens/payment_success_screen.dart';
 import 'package:eventhub_mobile/services/api_service.dart';
 import 'package:eventhub_mobile/widgets/bnb_countdown_badge.dart';
+import 'package:eventhub_mobile/widgets/bnb_qr_container.dart';
 import '../helpers/test_helpers.dart';
 
 void main() {
@@ -643,8 +645,489 @@ void main() {
     });
   });
 
+  group('Issue #34: _regenerateQr sin fallback divergente para attendees vacío', () {
+    testWidgets('con attendees vacío y bnbResponse válido, dispara assert en debug sin decodificar QR, iniciar timers ni llamar a generateBnbQr', (WidgetTester tester) async {
+      final fakeApi = FakeApiService();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: BnbPaymentScreen(
+            event: createDummyEvent(),
+            selectedTier: TicketTier(name: 'General', price: 100.0),
+            bnbResponse: createDummyBnbResponse(),
+            attendees: const [],
+            apiService: fakeApi,
+            initialSecondsRemaining: 0,
+          ),
+        ),
+      );
+
+      final dynamic state = tester.state(find.byType(BnbPaymentScreen));
+      final initialBytes = state.qrBytesForTest;
+      final initialPollingActive = state.hasActivePollingTimerForTest;
+      final initialCountdownActive = state.hasActiveCountdownTimerForTest;
+      expect(initialBytes, isNotNull);
+      expect(initialCountdownActive, isFalse);
+
+      await expectLater(
+        () => state.regenerateQrForTest(),
+        throwsAssertionError,
+      );
+
+      expect(fakeApi.generateBnbQrCallCount, 0);
+      expect(identical(state.qrBytesForTest, initialBytes), isTrue);
+      expect(state.hasActivePollingTimerForTest, initialPollingActive);
+      expect(state.hasActiveCountdownTimerForTest, isFalse);
+    });
+
+    testWidgets('con attendees vacío simulando modo release, lanza StateError con mensaje acordado, muestra mensaje en UI y no toca timers ni API', (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(800, 1400);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final fakeApi = FakeApiService();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: BnbPaymentScreen(
+            event: createDummyEvent(),
+            selectedTier: TicketTier(name: 'General', price: 100.0),
+            bnbResponse: createDummyBnbResponse(qrBase64: '### INVALID BASE64 ###'),
+            attendees: const [],
+            apiService: fakeApi,
+          ),
+        ),
+      );
+
+      final dynamic state = tester.state(find.byType(BnbPaymentScreen));
+      expect(state.qrBytesForTest, isNull);
+      expect(state.hasActivePollingTimerForTest, isFalse);
+      expect(state.hasActiveCountdownTimerForTest, isFalse);
+
+      await expectLater(
+        () => state.regenerateQrForTest(simulateRelease: true),
+        throwsA(
+          isA<StateError>().having(
+            (e) => e.message,
+            'message',
+            'No se puede regenerar el QR sin asistentes; el flujo de Checkout siempre los provee.',
+          ),
+        ),
+      );
+
+      await tester.pump();
+
+      expect(fakeApi.generateBnbQrCallCount, 0);
+      expect(state.qrBytesForTest, isNull);
+      expect(state.hasActivePollingTimerForTest, isFalse);
+      expect(state.hasActiveCountdownTimerForTest, isFalse);
+      expect(
+        find.text('No se pudo regenerar el pago. Volvé a iniciar la compra.'),
+        findsAtLeastNWidgets(1),
+      );
+    });
+
+    testWidgets('con attendees no vacío y SocketException en ApiService, setea _qrDecodeFailed=true y _retryFailed=true sin fallback silencioso', (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(800, 1400);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final fakeApi = FakeApiService(
+        generateBnbQrException: const SocketException('Sin conexión a internet'),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: BnbPaymentScreen(
+            event: createDummyEvent(),
+            selectedTier: TicketTier(name: 'General', price: 100.0),
+            bnbResponse: createDummyBnbResponse(qrBase64: '### INVALID BASE64 ###'),
+            attendees: [AttendeeInput(name: 'Carlos Perez', ci: '1234567')],
+            apiService: fakeApi,
+          ),
+        ),
+      );
+
+      final dynamic state = tester.state(find.byType(BnbPaymentScreen));
+
+      await tester.tap(find.widgetWithText(ElevatedButton, 'Reintentar'));
+      await tester.pump();
+      await tester.pumpAndSettle();
+
+      expect(fakeApi.generateBnbQrCallCount, 1);
+      expect(state.isQrDecodeFailedForTest, isTrue);
+      expect(state.isRetryFailedForTest, isTrue);
+      expect(state.qrBytesForTest, isNull);
+      expect(find.byType(Image), findsNothing);
+      expect(
+        find.text('Reintento fallido. Probá más tarde o contactá a soporte.'),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets('regeneración exitosa con attendees no vacío registra log con orderId y secondsRemaining', (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(800, 1400);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final originalDebugPrint = debugPrint;
+      final logs = <String>[];
+      final fakeApi = FakeApiService(
+        bnbQrResponseToReturn: createDummyBnbResponse(),
+      );
+
+      debugPrint = (String? message, {int? wrapWidth}) {
+        if (message != null) logs.add(message);
+      };
+
+      try {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: BnbPaymentScreen(
+              event: createDummyEvent(),
+              selectedTier: TicketTier(name: 'General', price: 100.0),
+              bnbResponse: createDummyBnbResponse(qrBase64: '### INVALID BASE64 ###'),
+              attendees: [AttendeeInput(name: 'Carlos Perez', ci: '1234567')],
+              apiService: fakeApi,
+              initialSecondsRemaining: 900,
+            ),
+          ),
+        );
+
+        await tester.tap(find.widgetWithText(ElevatedButton, 'Reintentar'));
+        await tester.pump();
+        await tester.pumpAndSettle();
+      } finally {
+        debugPrint = originalDebugPrint;
+      }
+
+      expect(fakeApi.generateBnbQrCallCount, 1);
+      expect(find.byType(Image), findsOneWidget);
+      expect(
+        logs.any(
+          (line) =>
+              line.contains('BNB QR regenerado: orderId=ORD-12345') &&
+              line.contains('secondsRemaining=900'),
+        ),
+        isTrue,
+      );
+    });
+
+    testWidgets('al regenerar con IDs distintos, actualiza orden activa, reinicia contador y usa nuevos IDs en polling y tickets', (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(800, 1400);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final initialResponse = createDummyBnbResponse(
+        orderId: 'ORD-OLD-001',
+        qrId: 'QR-OLD-001',
+        qrBase64: '### INVALID BASE64 ###',
+        totalAmount: 100.0,
+      );
+      final regeneratedResponse = createDummyBnbResponse(
+        orderId: 'ORD-NEW-999',
+        qrId: 'QR-NEW-999',
+        totalAmount: 180.0,
+      );
+
+      final fakeApi = FakeApiService(
+        statusToReturn: PaymentVerificationStatus.pending,
+        bnbQrResponseToReturn: regeneratedResponse,
+      );
+      final fakeStorage = FakeStorageService();
+
+      final originalDebugPrint = debugPrint;
+      final logs = <String>[];
+      debugPrint = (String? message, {int? wrapWidth}) {
+        if (message != null) logs.add(message);
+      };
+
+      try {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: BnbPaymentScreen(
+              event: createDummyEvent(),
+              selectedTier: TicketTier(name: 'General', price: 180.0),
+              bnbResponse: initialResponse,
+              attendees: [AttendeeInput(name: 'Carlos Perez', ci: '1234567')],
+              apiService: fakeApi,
+              storageService: fakeStorage,
+              initialSecondsRemaining: 12,
+            ),
+          ),
+        );
+
+        final dynamic state = tester.state(find.byType(BnbPaymentScreen));
+        expect(state.activeBnbResponseForTest.orderId, 'ORD-OLD-001');
+        expect(state.secondsRemainingForTest, 12);
+
+        // Regenerar orden vía botón Reintentar
+        await tester.tap(find.widgetWithText(ElevatedButton, 'Reintentar'));
+        await tester.pump();
+        await tester.pump();
+
+        // Orden activa, UI y contador actualizados al instante con los nuevos datos
+        expect(state.activeBnbResponseForTest.orderId, 'ORD-NEW-999');
+        expect(state.activeBnbResponseForTest.qrId, 'QR-NEW-999');
+        expect(state.secondsRemainingForTest, 900);
+        expect(find.text('Tiempo restante: 15:00'), findsOneWidget);
+        expect(find.text('Bs. 180.00'), findsOneWidget);
+        expect(
+          logs.any(
+            (line) => line.contains('BNB QR regenerado: orderId=ORD-NEW-999, secondsRemaining=900'),
+          ),
+          isTrue,
+        );
+
+        // 1er poll (4s) -> consulta con orderId y qrId regenerados
+        await tester.pump(const Duration(seconds: 4));
+        await tester.pump();
+        expect(fakeApi.checkStatusCalls.length, 1);
+        expect(fakeApi.checkStatusCalls.first.orderId, 'ORD-NEW-999');
+        expect(fakeApi.checkStatusCalls.first.qrId, 'QR-NEW-999');
+
+        // 2do poll (4s) con pago completado -> emite ticket con el orderId regenerado
+        fakeApi.statusToReturn = PaymentVerificationStatus.completed;
+        fakeApi.attendeesRawToReturn = [
+          {
+            'id': 'REAL-TICKET-999',
+            'qrCode': 'SIGNED-CRYPTO-999',
+          },
+        ];
+
+        await tester.pump(const Duration(seconds: 4));
+        await tester.pumpAndSettle();
+
+        expect(fakeApi.checkStatusCalls.last.orderId, 'ORD-NEW-999');
+        expect(fakeApi.checkStatusCalls.last.qrId, 'QR-NEW-999');
+        expect(fakeStorage.savedTickets.length, 1);
+        expect(fakeStorage.savedTickets.single.orderId, 'ORD-NEW-999');
+        expect(find.byType(PaymentSuccessScreen), findsOneWidget);
+      } finally {
+        debugPrint = originalDebugPrint;
+      }
+    });
+
+    testWidgets('recalcula expiración según expiresInSeconds de la orden regenerada y muestra nuevo orderId al expirar', (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(800, 1400);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final initialResponse = createDummyBnbResponse(
+        orderId: 'ORD-OLD-001',
+        qrId: 'QR-OLD-001',
+        qrBase64: '### INVALID BASE64 ###',
+      );
+      final regeneratedResponse = createDummyBnbResponse(
+        orderId: 'ORD-NEW-888',
+        qrId: 'QR-NEW-888',
+        expiresInSeconds: 2,
+      );
+
+      final fakeApi = FakeApiService(
+        statusToReturn: PaymentVerificationStatus.pending,
+        bnbQrResponseToReturn: regeneratedResponse,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: BnbPaymentScreen(
+            event: createDummyEvent(),
+            selectedTier: TicketTier(name: 'General', price: 100.0),
+            bnbResponse: initialResponse,
+            attendees: [AttendeeInput(name: 'Carlos Perez', ci: '1234567')],
+            apiService: fakeApi,
+            initialSecondsRemaining: 600,
+          ),
+        ),
+      );
+
+      await tester.tap(find.widgetWithText(ElevatedButton, 'Reintentar'));
+      await tester.pump();
+      await tester.pump();
+
+      final dynamic state = tester.state(find.byType(BnbPaymentScreen));
+      expect(state.secondsRemainingForTest, 2);
+      expect(find.text('Tiempo restante: 00:02'), findsOneWidget);
+
+      // Transcurren 2 segundos -> la orden regenerada expira y muestra su orderId
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Código QR Vencido'), findsOneWidget);
+      expect(find.text('ORD-NEW-888'), findsOneWidget);
+      expect(find.text('ORD-OLD-001'), findsNothing);
+
+      // Polling detenido tras expirar
+      final callsAtExpiry = fakeApi.checkStatusCallCount;
+      await tester.pump(const Duration(seconds: 4));
+      expect(fakeApi.checkStatusCallCount, callsAtExpiry);
+    });
+  });
+
+  group('Issue #37: Feedback visual durante regeneración de QR', () {
+    testWidgets('limpia _qrBytes y muestra CircularProgressIndicator con "Regenerando QR..." durante los 2s del await, luego muestra el nuevo QR', (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(800, 1400);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final initialResponse = createDummyBnbResponse(
+        orderId: 'ORD-INIT-001',
+        qrId: 'QR-INIT-001',
+      );
+      final regeneratedResponse = createDummyBnbResponse(
+        orderId: 'ORD-REGEN-002',
+        qrId: 'QR-REGEN-002',
+      );
+
+      final fakeApi = FakeApiService(
+        statusToReturn: PaymentVerificationStatus.pending,
+        generateBnbQrDelay: const Duration(seconds: 2),
+        bnbQrResponseToReturn: regeneratedResponse,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: BnbPaymentScreen(
+            event: createDummyEvent(),
+            selectedTier: TicketTier(name: 'General', price: 100.0),
+            bnbResponse: initialResponse,
+            attendees: [AttendeeInput(name: 'Carlos Perez', ci: '1234567')],
+            apiService: fakeApi,
+          ),
+        ),
+      );
+
+      final dynamic state = tester.state(find.byType(BnbPaymentScreen));
+
+      // Estado inicial: QR viejo visible y sin spinner de regeneración
+      expect(state.qrBytesForTest, isNotNull);
+      expect(find.byType(Image), findsOneWidget);
+      expect(find.text('Escaneá con cualquier app bancaria'), findsOneWidget);
+      expect(find.byKey(const Key('bnb_qr_regenerating_spinner')), findsNothing);
+      expect(find.text('Regenerando QR...'), findsNothing);
+
+      // Disparar regeneración con latencia de 2s
+      final future = state.regenerateQrForTest();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+
+      // Durante el await: _qrBytes es null, el QR viejo desapareció y el spinner es visible
+      expect(state.qrBytesForTest, isNull);
+      expect(find.byType(Image), findsNothing);
+      expect(find.byType(CircularProgressIndicator), findsOneWidget);
+      expect(find.byKey(const Key('bnb_qr_regenerating_spinner')), findsOneWidget);
+      expect(find.text('Regenerando QR...'), findsOneWidget);
+      expect(find.text('Escaneá con cualquier app bancaria'), findsNothing);
+
+      // Avanzar el resto de los 2s hasta completar la regeneración
+      await tester.pump(const Duration(seconds: 2));
+      await future;
+      await tester.pumpAndSettle();
+
+      // Tras el éxito: spinner desaparece y se renderiza el nuevo QR
+      expect(state.qrBytesForTest, isNotNull);
+      expect(state.activeBnbResponseForTest.orderId, 'ORD-REGEN-002');
+      expect(find.byType(CircularProgressIndicator), findsNothing);
+      expect(find.byKey(const Key('bnb_qr_regenerating_spinner')), findsNothing);
+      expect(find.text('Regenerando QR...'), findsNothing);
+      expect(find.byType(Image), findsOneWidget);
+      expect(find.text('Escaneá con cualquier app bancaria'), findsOneWidget);
+    });
+
+    testWidgets('al presionar Reintentar tras fallo de Base64, muestra spinner durante los 2s y luego muestra error si falla', (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(800, 1400);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final fakeApi = FakeApiService(
+        generateBnbQrDelay: const Duration(seconds: 2),
+        generateBnbQrException: const SocketException('Sin conexión'),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: BnbPaymentScreen(
+            event: createDummyEvent(),
+            selectedTier: TicketTier(name: 'General', price: 100.0),
+            bnbResponse: createDummyBnbResponse(qrBase64: '### INVALID BASE64 ###'),
+            attendees: [AttendeeInput(name: 'Carlos Perez', ci: '1234567')],
+            apiService: fakeApi,
+          ),
+        ),
+      );
+
+      final dynamic state = tester.state(find.byType(BnbPaymentScreen));
+
+      // Presionar Reintentar
+      await tester.tap(find.widgetWithText(ElevatedButton, 'Reintentar'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+
+      // Durante los 2s: muestra spinner y "Regenerando QR..." en lugar del panel de error
+      expect(state.qrBytesForTest, isNull);
+      expect(find.byType(CircularProgressIndicator), findsOneWidget);
+      expect(find.text('Regenerando QR...'), findsOneWidget);
+      expect(find.widgetWithText(ElevatedButton, 'Reintentar'), findsNothing);
+
+      // Terminan los 2s y falla con SocketException -> vuelve botón Reintentar y _qrBytes sigue null
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pumpAndSettle();
+
+      expect(state.qrBytesForTest, isNull);
+      expect(find.byType(Image), findsNothing);
+      expect(find.byKey(const Key('bnb_qr_regenerating_spinner')), findsNothing);
+      expect(find.widgetWithText(ElevatedButton, 'Reintentar'), findsOneWidget);
+      expect(
+        find.text('Reintento fallido. Probá más tarde o contactá a soporte.'),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets('BnbQrContainer separa carga inicial (qrBytes null, isRetrying false) de regeneración (isRetrying true)', (WidgetTester tester) async {
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: BnbQrContainer(
+              qrBytes: null,
+              isFailed: false,
+              isRetrying: false,
+            ),
+          ),
+        ),
+      );
+
+      // Carga inicial: muestra spinner sin texto de regeneración y conserva el texto bancario
+      expect(find.byType(CircularProgressIndicator), findsOneWidget);
+      expect(find.byKey(const Key('bnb_qr_regenerating_spinner')), findsNothing);
+      expect(find.text('Escaneá con cualquier app bancaria'), findsOneWidget);
+      expect(find.text('Regenerando QR...'), findsNothing);
+      expect(find.text('Aguardá un momento...'), findsNothing);
+
+      // Regeneración activa: muestra spinner de regeneración y sus textos propios
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: BnbQrContainer(
+              qrBytes: null,
+              isFailed: false,
+              isRetrying: true,
+            ),
+          ),
+        ),
+      );
+
+      expect(find.byType(CircularProgressIndicator), findsOneWidget);
+      expect(find.byKey(const Key('bnb_qr_regenerating_spinner')), findsOneWidget);
+      expect(find.text('Regenerando QR...'), findsOneWidget);
+      expect(find.text('Aguardá un momento...'), findsOneWidget);
+      expect(find.text('Escaneá con cualquier app bancaria'), findsNothing);
+    });
+  });
+
   group('Issue #38: Cancelación de orden en dispose de BnbPaymentScreen', () {
-    testWidgets('al disponer BnbPaymentScreen sin completar pago ni expirar, invoca cancelOrder exactamente una vez con el orderId correcto', (WidgetTester tester) async {
+    testWidgets('al disponer BnbPaymentScreen sin completar pago ni expirar, invoca cancelOrder exactamente una vez con el orderId y orderToken activos', (WidgetTester tester) async {
       final fakeApi = FakeApiService(statusToReturn: PaymentVerificationStatus.pending);
 
       await tester.pumpWidget(
@@ -670,6 +1153,7 @@ void main() {
 
       expect(fakeApi.cancelOrderCallCount, 1);
       expect(fakeApi.cancelledOrderIds, ['ORD-12345']);
+      expect(fakeApi.cancelOrderCalls.single.orderToken, 'tok-dummy-123');
     });
 
     testWidgets('al presionar el botón cerrar (Navigator.pop) antes de pagar, cancela la orden pendiente', (WidgetTester tester) async {
@@ -714,6 +1198,50 @@ void main() {
       expect(fakeApi.cancelledOrderIds, ['ORD-12345']);
     });
 
+    testWidgets('tras regenerar QR, dispose sin pagar cancela el orderId y orderToken de la orden activa', (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(800, 1400);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final fakeApi = FakeApiService(
+        statusToReturn: PaymentVerificationStatus.pending,
+        bnbQrResponseToReturn: createDummyBnbResponse(
+          orderId: 'ORD-REGEN-777',
+          orderToken: 'tok-regen-777',
+          qrId: 'QR-REGEN-777',
+        ),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: BnbPaymentScreen(
+            event: createDummyEvent(),
+            selectedTier: TicketTier(name: 'General', price: 100.0),
+            bnbResponse: createDummyBnbResponse(
+              orderId: 'ORD-INIT-001',
+              orderToken: 'tok-init-001',
+              qrBase64: '### INVALID BASE64 ###',
+            ),
+            attendees: [AttendeeInput(name: 'Juan Perez', ci: '1234567')],
+            apiService: fakeApi,
+            initialSecondsRemaining: 900,
+          ),
+        ),
+      );
+
+      await tester.tap(find.widgetWithText(ElevatedButton, 'Reintentar'));
+      await tester.pump();
+      await tester.pump();
+      expect(fakeApi.cancelOrderCallCount, 0);
+
+      await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
+      await tester.pumpAndSettle();
+
+      expect(fakeApi.cancelOrderCallCount, 1);
+      expect(fakeApi.cancelledOrderIds, ['ORD-REGEN-777']);
+      expect(fakeApi.cancelOrderCalls.single.orderToken, 'tok-regen-777');
+    });
+
     testWidgets('cuando _paymentCompleted es true al navegar a PaymentSuccessScreen, dispose NO invoca cancelOrder', (WidgetTester tester) async {
       final fakeApi = FakeApiService(
         statusToReturn: PaymentVerificationStatus.completed,
@@ -752,6 +1280,99 @@ void main() {
       // Desmontar todo el árbol tampoco dispara cancelación
       await tester.pumpWidget(const SizedBox.shrink());
       expect(fakeApi.cancelOrderCallCount, 0);
+    });
+
+    testWidgets('cuando el pago es completed pero saveTickets falla, _paymentCompleted ya está activo y dispose NO cancela la orden pagada', (WidgetTester tester) async {
+      final fakeApi = FakeApiService(
+        statusToReturn: PaymentVerificationStatus.completed,
+        attendeesRawToReturn: [
+          {
+            'id': 'REAL-ID-789',
+            'qrCode': 'SIGNED-CRYPTOGRAPHIC-DATA-XYZ',
+          },
+        ],
+        voucherId: 'VOUCHER-555',
+      );
+      final fakeStorage = FakeStorageService(
+        saveTicketsException: Exception('Error de almacenamiento local'),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: BnbPaymentScreen(
+            event: createDummyEvent(),
+            selectedTier: TicketTier(name: 'General', price: 100.0),
+            bnbResponse: createDummyBnbResponse(),
+            attendees: [AttendeeInput(name: 'Juan Perez', ci: '1234567')],
+            apiService: fakeApi,
+            storageService: fakeStorage,
+            initialSecondsRemaining: 900,
+          ),
+        ),
+      );
+
+      // El polling recibe completed, marca _paymentCompleted = true e intenta guardar entradas (falla)
+      await tester.pump(const Duration(seconds: 4));
+      await tester.pump();
+
+      expect(fakeStorage.saveTicketsCallCount, 1);
+      expect(find.byType(PaymentSuccessScreen), findsNothing);
+      expect(fakeApi.cancelOrderCallCount, 0);
+
+      // Al cerrar/desmontar la pantalla después del fallo de guardado, NO debe cancelar la orden pagada
+      await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
+      await tester.pumpAndSettle();
+
+      expect(fakeApi.cancelOrderCallCount, 0);
+      expect(fakeApi.cancelledOrderIds, isEmpty);
+    });
+
+    testWidgets('si la pantalla se desmonta concurrentemente mientras saveTickets está en curso tras pago completed, dispose NO cancela la orden', (WidgetTester tester) async {
+      final saveCompleter = Completer<void>();
+      final fakeApi = FakeApiService(
+        statusToReturn: PaymentVerificationStatus.completed,
+        attendeesRawToReturn: [
+          {
+            'id': 'REAL-ID-789',
+            'qrCode': 'SIGNED-CRYPTOGRAPHIC-DATA-XYZ',
+          },
+        ],
+        voucherId: 'VOUCHER-555',
+      );
+      final fakeStorage = FakeStorageService(
+        onSaveTickets: (_) => saveCompleter.future,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: BnbPaymentScreen(
+            event: createDummyEvent(),
+            selectedTier: TicketTier(name: 'General', price: 100.0),
+            bnbResponse: createDummyBnbResponse(),
+            attendees: [AttendeeInput(name: 'Juan Perez', ci: '1234567')],
+            apiService: fakeApi,
+            storageService: fakeStorage,
+            initialSecondsRemaining: 900,
+          ),
+        ),
+      );
+
+      // El polling recibe completed y queda suspendido en saveTickets
+      await tester.pump(const Duration(seconds: 4));
+      await tester.pump();
+      expect(fakeStorage.saveTicketsCallCount, 1);
+      expect(saveCompleter.isCompleted, isFalse);
+
+      // Desmontar la pantalla concurrentemente antes de que termine saveTickets
+      await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
+      await tester.pump();
+      expect(fakeApi.cancelOrderCallCount, 0);
+
+      // Completar el guardado en curso no lanza excepción sobre estado desmontado ni dispara cancelación
+      saveCompleter.complete();
+      await tester.pumpAndSettle();
+      expect(fakeApi.cancelOrderCallCount, 0);
+      expect(fakeApi.cancelledOrderIds, isEmpty);
     });
 
     testWidgets('cuando _isExpired es true (inicial o por backend), dispose NO invoca cancelOrder', (WidgetTester tester) async {
@@ -803,29 +1424,98 @@ void main() {
       expect(fakeApiBackendExpired.cancelOrderCallCount, 0);
     });
 
-    test('ApiService.cancelOrder envía POST al endpoint de cancelación y no lanza excepción ante fallos', () async {
+    test('ApiService.cancelOrder cumple contrato /payments/bnb/:orderId/cancel con Bearer y registra fallos HTTP en debug con enmascaramiento', () async {
       late Uri capturedUri;
       late String capturedMethod;
+      late Map<String, String> capturedHeaders;
       late Map<String, dynamic> capturedBody;
 
-      final okClient = MockClient((request) async {
-        capturedUri = request.url;
-        capturedMethod = request.method;
-        capturedBody = jsonDecode(request.body) as Map<String, dynamic>;
-        return http.Response(jsonEncode({'success': true}), 200);
+      final logs = <String>[];
+      final originalDebugPrint = debugPrint;
+      debugPrint = (String? message, {int? wrapWidth}) {
+        if (message != null) logs.add(message);
+      };
+
+      try {
+        final okClient = MockClient((request) async {
+          capturedUri = request.url;
+          capturedMethod = request.method;
+          capturedHeaders = request.headers;
+          capturedBody = jsonDecode(request.body) as Map<String, dynamic>;
+          return http.Response(jsonEncode({'status': 'EXPIRED', 'orderId': 'ORD-999'}), 200);
+        });
+
+        await ApiService(client: okClient).cancelOrder('ORD-999', orderToken: 'tok-999');
+        expect(capturedMethod, 'POST');
+        expect(capturedUri.toString(), ApiConfig.cancelBnbOrderEndpoint('ORD-999'));
+        expect(capturedHeaders['Authorization'], 'Bearer tok-999');
+        expect(capturedBody['orderId'], 'ORD-999');
+        expect(logs, isEmpty);
+
+        // Ante 404, 409 o 500, no lanza excepción y registra el fallo HTTP en debug enmascarado
+        final notFoundClient = MockClient(
+          (_) async => http.Response('{"error":"Not Found","token":"secret-tok"}', 404),
+        );
+        await expectLater(
+          ApiService(client: notFoundClient).cancelOrder('ORD-999', orderToken: 'tok-999'),
+          completes,
+        );
+
+        final conflictClient = MockClient(
+          (_) async => http.Response(
+            '{"error":{"code":"ORDER_ALREADY_COMPLETED","message":"Orden pagada por buyer@example.com"}}',
+            409,
+          ),
+        );
+        await expectLater(
+          ApiService(client: conflictClient).cancelOrder('ORD-999', orderToken: 'tok-999'),
+          completes,
+        );
+
+        final serverErrorClient = MockClient(
+          (_) async => http.Response('Bearer secret-jwt-value', 500),
+        );
+        await expectLater(
+          ApiService(client: serverErrorClient).cancelOrder('ORD-999', orderToken: 'tok-999'),
+          completes,
+        );
+
+        expect(logs.any((l) => l.contains('Error HTTP 404') && l.contains('[REDACTED]') && !l.contains('secret-tok')), isTrue);
+        expect(logs.any((l) => l.contains('Error HTTP 409') && l.contains('[REDACTED_EMAIL]') && !l.contains('buyer@example.com')), isTrue);
+        expect(logs.any((l) => l.contains('Error HTTP 500') && l.contains('Bearer [REDACTED]') && !l.contains('secret-jwt-value')), isTrue);
+
+        // Ante SocketException, fire-and-forget no propaga excepción y registra en debug
+        final socketFailClient = MockClient((_) async => throw const SocketException('Offline'));
+        await expectLater(
+          ApiService(client: socketFailClient).cancelOrder('ORD-999', orderToken: 'tok-999'),
+          completes,
+        );
+        expect(logs.any((l) => l.contains('Error al cancelar orden BNB pendiente:')), isTrue);
+      } finally {
+        debugPrint = originalDebugPrint;
+      }
+    });
+
+    test('BnbQrResponse.fromJson extrae orderToken desde orderToken o token', () {
+      final fromOrderToken = BnbQrResponse.fromJson({
+        'success': true,
+        'orderId': 'ORD-1',
+        'orderToken': 'jwt-order-token',
+        'qrId': 'QR-1',
+        'qrBase64': 'abc',
+        'totalAmount': 100,
       });
+      expect(fromOrderToken.orderToken, 'jwt-order-token');
 
-      await ApiService(client: okClient).cancelOrder('ORD-999');
-      expect(capturedMethod, 'POST');
-      expect(capturedUri.toString(), ApiConfig.cancelBnbOrderEndpoint);
-      expect(capturedBody['orderId'], 'ORD-999');
-
-      // Ante 404, 500 o SocketException, fire-and-forget no propaga excepción
-      final notFoundClient = MockClient((_) async => http.Response('Not Found', 404));
-      await expectLater(ApiService(client: notFoundClient).cancelOrder('ORD-999'), completes);
-
-      final socketFailClient = MockClient((_) async => throw const SocketException('Offline'));
-      await expectLater(ApiService(client: socketFailClient).cancelOrder('ORD-999'), completes);
+      final fromLegacyToken = BnbQrResponse.fromJson({
+        'success': true,
+        'orderId': 'ORD-2',
+        'token': 'jwt-legacy-token',
+        'qrId': 'QR-2',
+        'qrBase64': 'abc',
+        'totalAmount': 100,
+      });
+      expect(fromLegacyToken.orderToken, 'jwt-legacy-token');
     });
   });
 }

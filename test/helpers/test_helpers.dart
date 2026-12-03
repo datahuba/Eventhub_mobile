@@ -7,17 +7,20 @@ import 'package:eventhub_mobile/services/storage_service.dart';
 
 class FakeApiService extends ApiService {
   int checkStatusCallCount = 0;
+  final List<({String orderId, String? qrId})> checkStatusCalls = [];
   PaymentVerificationStatus statusToReturn;
   List<dynamic>? attendeesRawToReturn;
   String? voucherIdToReturn;
   List<Event>? eventsToReturn;
   Duration? checkStatusDelay;
+  Duration? generateBnbQrDelay;
   Exception? exceptionToThrow;
   int? throwExceptionTimes;
   int generateBnbQrCallCount = 0;
   int getEventsCallCount = 0;
   int cancelOrderCallCount = 0;
   final List<String> cancelledOrderIds = [];
+  final List<({String orderId, String? orderToken})> cancelOrderCalls = [];
   BnbQrResponse? bnbQrResponseToReturn;
   Exception? generateBnbQrException;
   Object? generateBnbQrError;
@@ -30,6 +33,7 @@ class FakeApiService extends ApiService {
     String? voucherId,
     String? voucherIdToReturn,
     this.checkStatusDelay,
+    this.generateBnbQrDelay,
     this.exceptionToThrow,
     this.throwExceptionTimes,
     this.bnbQrResponseToReturn,
@@ -48,6 +52,9 @@ class FakeApiService extends ApiService {
     required List<AttendeeInput> attendees,
   }) async {
     generateBnbQrCallCount++;
+    if (generateBnbQrDelay != null) {
+      await Future.delayed(generateBnbQrDelay!);
+    }
     if (generateBnbQrError != null) {
       throw generateBnbQrError!;
     }
@@ -72,6 +79,7 @@ class FakeApiService extends ApiService {
     String? qrId,
   }) async {
     checkStatusCallCount++;
+    checkStatusCalls.add((orderId: orderId, qrId: qrId));
     if (checkStatusDelay != null) {
       await Future.delayed(checkStatusDelay!);
     }
@@ -90,9 +98,10 @@ class FakeApiService extends ApiService {
     );
   }
   @override
-  Future<void> cancelOrder(String orderId) async {
+  Future<void> cancelOrder(String orderId, {String? orderToken}) async {
     cancelOrderCallCount++;
     cancelledOrderIds.add(orderId);
+    cancelOrderCalls.add((orderId: orderId, orderToken: orderToken));
   }
 }
 
@@ -110,10 +119,23 @@ class FailingDelayedApiService extends ApiService {
 class FakeStorageService extends StorageService {
   int saveTicketsCallCount = 0;
   List<IssuedTicket> savedTickets = [];
+  Exception? saveTicketsException;
+  Future<void> Function(List<IssuedTicket>)? onSaveTickets;
+
+  FakeStorageService({
+    this.saveTicketsException,
+    this.onSaveTickets,
+  });
 
   @override
   Future<void> saveTickets(List<IssuedTicket> newTickets) async {
     saveTicketsCallCount++;
+    if (onSaveTickets != null) {
+      await onSaveTickets!(newTickets);
+    }
+    if (saveTicketsException != null) {
+      throw saveTicketsException!;
+    }
     savedTickets.addAll(newTickets);
   }
 
@@ -143,17 +165,28 @@ Event createDummyEvent() {
   );
 }
 
-BnbQrResponse createDummyBnbResponse({String? qrBase64}) {
+BnbQrResponse createDummyBnbResponse({
+  String? qrBase64,
+  String orderId = 'ORD-12345',
+  String? orderToken = 'tok-dummy-123',
+  String qrId = 'QR-999',
+  double totalAmount = 100.0,
+  DateTime? expiresAt,
+  int? expiresInSeconds,
+}) {
   return BnbQrResponse(
     success: true,
-    orderId: 'ORD-12345',
-    qrId: 'QR-999',
+    orderId: orderId,
+    orderToken: orderToken,
+    qrId: qrId,
     qrBase64: qrBase64 ??
         'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
-    totalAmount: 100.0,
+    totalAmount: totalAmount,
     currency: 'BOB',
     eventTitle: 'Concierto de Prueba',
     tier: 'General',
     quantity: 1,
+    expiresAt: expiresAt,
+    expiresInSeconds: expiresInSeconds,
   );
 }
