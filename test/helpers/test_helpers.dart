@@ -18,9 +18,13 @@ class FakeApiService extends ApiService {
   int? throwExceptionTimes;
   int generateBnbQrCallCount = 0;
   int getEventsCallCount = 0;
+  int cancelOrderCallCount = 0;
+  final List<String> cancelledOrderIds = [];
+  final List<({String orderId, String? orderToken})> cancelOrderCalls = [];
   BnbQrResponse? bnbQrResponseToReturn;
   Exception? generateBnbQrException;
   Object? generateBnbQrError;
+  Future<BnbQrResponse> Function()? generateBnbQrHandler;
   Future<List<Event>> Function()? getEventsHandler;
 
   FakeApiService({
@@ -36,6 +40,7 @@ class FakeApiService extends ApiService {
     this.bnbQrResponseToReturn,
     this.generateBnbQrException,
     this.generateBnbQrError,
+    this.generateBnbQrHandler,
     this.getEventsHandler,
   }) : voucherIdToReturn = voucherId ?? voucherIdToReturn;
 
@@ -51,6 +56,9 @@ class FakeApiService extends ApiService {
     generateBnbQrCallCount++;
     if (generateBnbQrDelay != null) {
       await Future.delayed(generateBnbQrDelay!);
+    }
+    if (generateBnbQrHandler != null) {
+      return generateBnbQrHandler!();
     }
     if (generateBnbQrError != null) {
       throw generateBnbQrError!;
@@ -94,6 +102,12 @@ class FakeApiService extends ApiService {
       voucherId: voucherIdToReturn,
     );
   }
+  @override
+  Future<void> cancelOrder(String orderId, {String? orderToken}) async {
+    cancelOrderCallCount++;
+    cancelledOrderIds.add(orderId);
+    cancelOrderCalls.add((orderId: orderId, orderToken: orderToken));
+  }
 }
 
 class FailingDelayedApiService extends ApiService {
@@ -110,10 +124,23 @@ class FailingDelayedApiService extends ApiService {
 class FakeStorageService extends StorageService {
   int saveTicketsCallCount = 0;
   List<IssuedTicket> savedTickets = [];
+  Exception? saveTicketsException;
+  Future<void> Function(List<IssuedTicket>)? onSaveTickets;
+
+  FakeStorageService({
+    this.saveTicketsException,
+    this.onSaveTickets,
+  });
 
   @override
   Future<void> saveTickets(List<IssuedTicket> newTickets) async {
     saveTicketsCallCount++;
+    if (onSaveTickets != null) {
+      await onSaveTickets!(newTickets);
+    }
+    if (saveTicketsException != null) {
+      throw saveTicketsException!;
+    }
     savedTickets.addAll(newTickets);
   }
 
@@ -146,6 +173,7 @@ Event createDummyEvent() {
 BnbQrResponse createDummyBnbResponse({
   String? qrBase64,
   String orderId = 'ORD-12345',
+  String? orderToken = 'tok-dummy-123',
   String qrId = 'QR-999',
   double totalAmount = 100.0,
   DateTime? expiresAt,
@@ -154,6 +182,7 @@ BnbQrResponse createDummyBnbResponse({
   return BnbQrResponse(
     success: true,
     orderId: orderId,
+    orderToken: orderToken,
     qrId: qrId,
     qrBase64: qrBase64 ??
         'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',

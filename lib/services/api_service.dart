@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import '../config/api_config.dart';
 import '../models/event.dart';
@@ -25,7 +26,7 @@ String maskSensitiveData(String input) {
   // Pares clave=valor o clave: valor sensibles (tokens, secretos, PII), con o sin comillas JSON
   masked = masked.replaceAllMapped(
     RegExp(
-      r'''\b(token|access_token|refresh_token|secret|password|passwd|pwd|api[_-]?key|authorization|auth|cookie|session|ci|dni|phone|celular|telefono)["']?\s*([:=])\s*("[^"]*"|'[^']*'|[^\s,;}\]]+)''',
+      r'''\b([a-z0-9_-]*token|client[_-]?secret|api[_-]?secret|secret|password|passwd|pwd|api[_-]?key|authorization|auth|cookie|session|ci|dni|buyer[_-]?phone|phone|celular|telefono)["']?\s*([:=])\s*("[^"]*"|'[^']*'|[^\s,;}\]]+)''',
       caseSensitive: false,
     ),
     (m) => '${m.group(1)}${m.group(2)}[REDACTED]',
@@ -229,6 +230,46 @@ class ApiService {
       }
     } catch (e) {
       throw Exception('Error al verificar pago: $e');
+    }
+  }
+
+  /// Cancela/libera una orden BNB pendiente llamando a
+  /// POST /api/payments/bnb/:orderId/cancel en modo fire-and-forget
+  /// sin propagar excepciones durante dispose().
+  Future<void> cancelOrder(String orderId, {String? orderToken}) async {
+    final trimmedId = orderId.trim();
+    if (trimmedId.isEmpty) return;
+
+    try {
+      final uri = Uri.parse(ApiConfig.cancelBnbOrderEndpoint(trimmedId));
+      final trimmedToken = orderToken?.trim();
+      final headers = <String, String>{
+        'Content-Type': 'application/json',
+        if (trimmedToken != null && trimmedToken.isNotEmpty)
+          'Authorization': 'Bearer $trimmedToken',
+      };
+
+      final response = await _client
+          .post(
+            uri,
+            headers: headers,
+            body: jsonEncode({'orderId': trimmedId}),
+          )
+          .timeout(const Duration(seconds: 5));
+
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        if (kDebugMode) {
+          debugPrint(
+            'Error HTTP ${response.statusCode} al cancelar orden BNB ($trimmedId): ${maskSensitiveData(response.body)}',
+          );
+        }
+      }
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint(
+          'Error al cancelar orden BNB pendiente: ${maskSensitiveData(e.toString())}',
+        );
+      }
     }
   }
 }

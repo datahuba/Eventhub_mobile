@@ -75,4 +75,6 @@ class ApiConfig {
   static String eventDetailEndpoint(String id) => '$baseUrl/events/$id';
   static String get generateBnbQrEndpoint => '$baseUrl/payments/bnb/generate-qr';
   static String get checkBnbStatusEndpoint => '$baseUrl/payments/bnb/check-status';
+  static String cancelBnbOrderEndpoint(String orderId) =>
+      '$baseUrl/payments/bnb/${Uri.encodeComponent(orderId)}/cancel';
 }

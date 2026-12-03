@@ -46,6 +46,8 @@ class _BnbPaymentScreenState extends State<BnbPaymentScreen> {
   Uint8List? _qrBytes;
   bool _isChecking = false;
   bool _isExpired = false;
+  bool _paymentCompleted = false;
+  bool _isDisposed = false;
   bool _qrDecodeFailed = false;
   bool _retryFailed = false;
   String? _retryErrorMessage;
@@ -74,13 +76,28 @@ class _BnbPaymentScreenState extends State<BnbPaymentScreen> {
     }
   }
 
+  void _cancelOrderIfValid(BnbQrResponse order) {
+    if (order.orderId.trim().isNotEmpty) {
+      unawaited(
+        _apiService.cancelOrder(
+          order.orderId,
+          orderToken: order.orderToken,
+        ),
+      );
+    }
+  }
+
   @override
   void dispose() {
+    _isDisposed = true;
     _pollingTimer?.cancel();
     _pollingTimer = null;
     _countdownTimer?.cancel();
     _countdownTimer = null;
     _consecutivePollFailures = 0;
+    if (!_paymentCompleted && !_isExpired) {
+      _cancelOrderIfValid(_activeBnbResponse);
+    }
     super.dispose();
   }
 
@@ -147,7 +164,7 @@ class _BnbPaymentScreenState extends State<BnbPaymentScreen> {
   /// `widget.bnbResponse.qrBase64` se utiliza únicamente en la decodificación inicial
   /// y se ignora tras el primer decode; nunca existe un fallback local sin backend.
   Future<void> _regenerateQr({bool enforceAssert = true}) async {
-    if (_isRetryingQr) return;
+    if (_isRetryingQr || _isDisposed) return;
 
     if (enforceAssert) {
       assert(
@@ -202,17 +219,41 @@ class _BnbPaymentScreenState extends State<BnbPaymentScreen> {
         tier: widget.selectedTier.name,
         attendees: widget.attendees,
       );
-      String cleanBase64 = regenerated.qrBase64.trim();
-      if (cleanBase64.contains(',')) {
-        cleanBase64 = cleanBase64.split(',').last;
+
+      if (!mounted || _isDisposed) {
+        _cancelOrderIfValid(regenerated);
+        _isRetryingQr = false;
+        return;
       }
-      final decoded = base64Decode(cleanBase64);
+
+      late final Uint8List decoded;
+      try {
+        String cleanBase64 = regenerated.qrBase64.trim();
+        if (cleanBase64.contains(',')) {
+          cleanBase64 = cleanBase64.split(',').last;
+        }
+        if (cleanBase64.isEmpty) {
+          throw const FormatException('QR Base64 vacío');
+        }
+        decoded = base64Decode(cleanBase64);
+      } catch (_) {
+        _cancelOrderIfValid(regenerated);
+        rethrow;
+      }
 
       // Cancelar timers previos de la orden anterior antes de activar la nueva orden.
       _countdownTimer?.cancel();
       _countdownTimer = null;
       _pollingTimer?.cancel();
       _pollingTimer = null;
+
+      // Cancelar la orden previa pendiente antes de reemplazarla por la nueva orden regenerada.
+      final previousOrder = _activeBnbResponse;
+      if (!_paymentCompleted &&
+          !_isExpired &&
+          previousOrder.orderId.trim() != regenerated.orderId.trim()) {
+        _cancelOrderIfValid(previousOrder);
+      }
 
       final nextSeconds = regenerated.resolveRemainingSeconds();
       final nextExpired = nextSeconds <= 0;
@@ -342,6 +383,10 @@ class _BnbPaymentScreenState extends State<BnbPaymentScreen> {
       }
 
       if (statusResp.status == PaymentVerificationStatus.completed) {
+        // Marcar el pago como completado apenas el backend lo confirma para evitar
+        // que dispose() intente cancelar una orden pagada ante error de guardado o desmontaje.
+        _paymentCompleted = true;
+
         final attendeesRaw = statusResp.attendeesRaw;
         bool isIncomplete = false;
 
